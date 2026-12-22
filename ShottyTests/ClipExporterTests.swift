@@ -69,6 +69,21 @@ final class ClipExporterTests: XCTestCase {
         XCTAssertTrue(try TestMovie.color(of: first, x: 0.25, y: 0.25).matches(.red))
     }
 
+    /// Recordings have no frames while the screen stands still.
+    func testGIFHoldsTheLastFrameUntilTheNextOneStarts() async throws {
+        let folder = try makeTemporaryFolder(self)
+        let source = folder.appendingPathComponent("source.mp4")
+        try await TestMovie.make(at: source, seconds: 2, fps: 1)
+        let output = try await ClipExporter().rendered(snapshot(source, edit: VideoEdit(format: .gif)), options: RenderOptions(gifFrameRate: 10))
+        let gif = try XCTUnwrap(CGImageSourceCreateWithURL(output as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetCount(gif), 20)
+        // The bottom right quadrant turns from white to black at one second.
+        for (index, color) in [(0, TestMovie.Color.white), (9, .white), (10, .black), (19, .black)] {
+            let frame = try XCTUnwrap(CGImageSourceCreateImageAtIndex(gif, index, nil))
+            XCTAssertTrue(try TestMovie.color(of: frame, x: 0.75, y: 0.75).matches(color), "Frame \(index)")
+        }
+    }
+
     func testUneditedClipsCopyTheRecordingAndRendersAreShared() async throws {
         let folder = try makeTemporaryFolder(self)
         let source = folder.appendingPathComponent("source.mp4")
