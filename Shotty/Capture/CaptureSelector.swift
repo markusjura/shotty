@@ -31,7 +31,8 @@ final class CaptureSelector {
     private(set) var selectedWindowFrame: CGRect?
     private(set) var selectedDisplayID: CGDirectDisplayID?
     /// True until window targets and any frozen snapshot are ready. The selection surface is already
-    /// visible and interactive; a confirmation made meanwhile runs as soon as loading finishes.
+    /// visible and interactive; a confirmation made meanwhile runs at once if `hasFrozenTarget`, else as
+    /// soon as loading finishes.
     private(set) var isLoading = false
     private var confirmWhenLoaded = false
     var errorMessage: String?
@@ -49,6 +50,9 @@ final class CaptureSelector {
     /// Window pixels for window selection: the window under the pointer when the capture started, then
     /// every other window. The frozen displays are in `displays`.
     private var frozenWindows: [FrozenCaptureSet] = []
+    /// Why the windows could not be frozen while selecting an area, which doesn't need them. Switching to
+    /// window selection reports it.
+    private var windowFailure: Error?
     private var operation: Task<Void, Never>?
     private var screenObservation: NSObjectProtocol?
     private var requestID = UUID()
@@ -101,7 +105,7 @@ final class CaptureSelector {
                 async let frozenDisplays = freezes ? Self.freeze(displays, with: capture) : nil
                 // Only area and window selection target windows; the other modes skip listing and freezing them.
                 // Listing takes milliseconds, so hovering highlights windows at once, while freezing them all can
-                // take a second or more. A confirmation waits for both.
+                // take a second or more. A confirmation waits only for the pixels it outputs.
                 let targets = try await selectsWindows ? WindowTarget.onScreen(screens, includesShotty: true) : []
                 try Task.checkCancellation()
                 guard requestID == request else { return }
@@ -136,7 +140,12 @@ final class CaptureSelector {
                 redraw()
                 if confirmWhenLoaded { confirm() }
             } catch is CancellationError { }
-            catch { if requestID == request { finish(.failure(error)) } }
+            catch {
+                // A freeze abandoned by an early confirmation must not fail the capture it no longer serves.
+                guard requestID == request, !Task.isCancelled else { return }
+                // The current mode, not the one the capture started in: Space may have changed it.
+                if self.kind == .area, hasFrozenTarget { windowFailure = error } else { finish(.failure(error)) }
+            }
         }
     }
 
@@ -269,6 +278,7 @@ final class CaptureSelector {
 
     func changeMode(_ newKind: CaptureKind) {
         guard isActive, drag == nil else { return }
+        if newKind == .window, let windowFailure { return finish(.failure(windowFailure)) }
         kind = newKind
         selection = nil
         isAdjusting = false
@@ -408,12 +418,22 @@ final class CaptureSelector {
         redraw()
     }
 
+    /// Option inverts the shadow setting for one window capture.
+    private var includesShadow: Bool { configuration.shadow != shadowInverted }
+
+    /// True once the pixels a confirmation outputs are frozen: the displays, or in window selection the
+    /// picked window. Other windows may still be freezing.
+    private var hasFrozenTarget: Bool {
+        guard kind == .window else { return displays.first?.image != nil }
+        return selectedWindowID.flatMap { frozenSnapshot(of: $0, shadow: includesShadow) } != nil
+    }
+
     func confirm() {
         guard isActive else { return }
-        guard !isLoading else { confirmWhenLoaded = true; return }
+        guard !isLoading || hasFrozenTarget else { confirmWhenLoaded = true; return }
         if kind == .window {
             guard let id = selectedWindowID, let target = windows.first(where: { $0.id == id }) else { return }
-            let shadow = configuration.shadow != shadowInverted
+            let shadow = includesShadow
             if freezes {
                 // A window without the chosen frozen variant must not fall back to live pixels.
                 guard let (set, snapshot) = frozenSnapshot(of: id, shadow: shadow) else {
@@ -476,6 +496,8 @@ final class CaptureSelector {
     private func produce(_ work: @escaping @MainActor () async throws -> CaptureSelection) {
         let request = requestID
         hidePanels()
+        // Windows may still be freezing; this capture no longer needs them.
+        operation?.cancel()
         operation = Task {
             do {
                 let result = try await work()
@@ -511,6 +533,7 @@ final class CaptureSelector {
         let sets = frozenWindows
         frozenWindows = []
         if !sets.isEmpty { Task { for set in sets { try? await set.close() } } }
+        windowFailure = nil
         displays.removeAll()
         windows.removeAll()
         selectedWindowID = nil
